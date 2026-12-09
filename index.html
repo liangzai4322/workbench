@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>工作台</title>
 <meta name="robots" content="noindex,nofollow">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="theme-color" content="#5b5fd6">
 <script>
 if(location.protocol !== 'file:' && !['localhost','127.0.0.1'].includes(location.hostname) && new URLSearchParams(location.search).get('demo') !== '1') document.documentElement.classList.add('cloud-locked');
 </script>
@@ -407,6 +411,14 @@ if(location.protocol !== 'file:' && !['localhost','127.0.0.1'].includes(location
   .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:11px 18px;border-radius:999px;background:var(--fg);color:var(--bg);font-size:13px;font-weight:500;box-shadow:var(--sh-lg);z-index:10000;animation:toast-in .4s var(--ease-pop);white-space:nowrap}
   .toast-btn{font-weight:650;color:#a5a8ff;text-decoration:underline;text-underline-offset:3px}
   .toast-btn:hover{color:#c7c9ff}
+  /* 冲突卡：右下角常驻，warn 色左边条（同 .attn） */
+  .conflict{position:fixed;right:24px;bottom:28px;width:min(420px,calc(100vw - 32px));z-index:9000;padding:16px 18px;overflow:hidden;border-color:color-mix(in srgb,var(--warn) 30%,var(--line));box-shadow:var(--sh-lg)}
+  .conflict::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:var(--warn)}
+  .conflict .card-h{margin-bottom:6px}
+  .clist li{display:flex;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line-2);font-size:13px}
+  .clist li:first-child{border-top:0}
+  .clist .ctext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg)}
+  @media (max-width:860px){.conflict{left:16px;right:16px;width:auto}.clist li{flex-wrap:wrap}}
   @keyframes toast-in{from{opacity:0;transform:translate(-50%,14px)}}
   html.still *,html.still *::before,html.still *::after{animation:none !important;transition:none !important}
   .dlg-act{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:20px;padding-top:16px;border-top:1px solid var(--line-2)}
@@ -489,7 +501,7 @@ if(location.protocol !== 'file:' && !['localhost','127.0.0.1'].includes(location
       <span class="spacer"></span>
       <button class="btn ghost sm" id="lockBtn" hidden>锁定</button>
     </div>
-    <div class="save" id="saveStatus" role="status"><span id="saveText">数据只存在这台电脑的浏览器里</span><button id="retrySync" hidden>重试</button><button id="reloadCloud" hidden>重新加载</button></div>
+    <div class="save" id="saveStatus" role="status"><span id="saveText">数据只存在这台电脑的浏览器里</span><button id="retrySync" hidden>重试</button></div>
   </aside>
   <main class="main" id="main"></main>
 </div>
@@ -667,6 +679,12 @@ if(location.protocol !== 'file:' && !['localhost','127.0.0.1'].includes(location
 </dialog>
 
 <div class="toast" id="toast" hidden><span id="toastMsg"></span><button type="button" class="toast-btn" id="toastUndo" hidden>撤销</button></div>
+
+<!-- 多设备同步：同一对象两台设备都改了时，在右下角逐条选择 -->
+<section class="card conflict" id="conflictBar" hidden>
+  <div class="card-h">两台设备改了同一处 <div class="right" id="conflictAll"><button class="btn ghost sm" data-cres="local">全部保留本机</button><button class="btn ghost sm" data-cres="remote">全部用云端</button></div></div>
+  <ul class="clist" id="conflictList"></ul>
+</section>
 
 <script>
 /* ================= 图标（Lucide 风格线性图标，内联 SVG） ================= */
@@ -872,6 +890,77 @@ function normTrash(x){
   return x.filter(e => e && typeof e.id === 'string' && KIND_LABEL[e.kind] && e.data && typeof e.data === 'object')
     .map(e => ({id:e.id, kind:e.kind, deletedAt: typeof e.deletedAt === 'string' ? e.deletedAt : todayISO(),
       projectId: typeof e.projectId === 'string' ? e.projectId : '', index: Number.isInteger(e.index) && e.index >= 0 ? e.index : 0, data:e.data}));
+}
+
+/* ================= 多设备合并（顶层纯函数，jsdom 可直接调用） ================= */
+// 任意来源的状态（服务器、本机、合并结果）→ 规范化副本。三方比较前三份都要过它，
+// 否则 progressUpdatedAt 之类“读入时补默认值”会被误判为本机改过
+function normalizeState(src){
+  const s = src && typeof src === 'object' ? JSON.parse(JSON.stringify(src)) : {};
+  return {version:3,
+    projects: Array.isArray(s.projects) ? s.projects.map(normProject) : [],
+    daily: normList(s.daily) || {items:[], log:{}},
+    weekly: normList(s.weekly) || {items:[], log:{}},
+    nightly: normList(s.nightly, {url:true}) || {items:[], log:{}},
+    trash: normTrash(s.trash)};
+}
+// 相等比较用的规范串：键排序，跳过 _ 开头的运行时字段（_all 等）与 undefined
+function canon(v){
+  if(Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+  if(v && typeof v === 'object') return '{' + Object.keys(v).filter(k => !k.startsWith('_') && v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+const MERGE_LABEL = {project:'项目', daily:'每日事项', weekly:'每周事项', nightly:'每晚事项'};
+// 按 id 三方合并一个数组。base 缺失（升级后第一次）时退化为两方比较：凡本机与云端不同的对象都算冲突
+function mergeById(baseArr, localArr, remoteArr, kind, conflicts){
+  const twoWay = !Array.isArray(baseArr);
+  const B = new Map((baseArr || []).map(x => [x.id, x])), L = new Map(localArr.map(x => [x.id, x])), R = new Map(remoteArr.map(x => [x.id, x]));
+  const keep = new Map();
+  for(const id of new Set([...B.keys(), ...L.keys(), ...R.keys()])){
+    const b = B.get(id), l = L.get(id), r = R.get(id);
+    const cb = b === undefined ? null : canon(b), cl = l === undefined ? null : canon(l), cr = r === undefined ? null : canon(r);
+    let out;
+    if(cl === cr) out = l;                         // 两边一样（含两边都删了）
+    else if(!twoWay && cl === cb) out = r;          // 本机没改 → 取云端（云端删了就删）
+    else if(!twoWay && cr === cb) out = l;          // 云端没改 → 取本机
+    else if(kind === 'trash') out = twoWay ? (l || r) : l;   // 回收站条目创建后不变：两方模式取并集
+    else {
+      const name = kind === 'project' ? (l?.name || r?.name || '未命名') : (l?.text || r?.text || '');
+      conflicts.push({kind, id, name, label:`${MERGE_LABEL[kind]}「${name}」`, local:l, remote:r});
+      out = l;                                     // 决定之前先保留本机看到的版本
+    }
+    if(out !== undefined) keep.set(id, out);
+  }
+  // 顺序：先按云端数组顺序排列保留下来的，再按本机顺序追加本机新增的
+  const order = [];
+  for(const x of remoteArr) if(keep.has(x.id)) order.push(keep.get(x.id));
+  for(const x of localArr) if(keep.has(x.id) && !R.has(x.id)) order.push(keep.get(x.id));
+  return order;
+}
+// 勾选记录按周期键做集合三方合并，永不冲突：done = (base ∪ 本机新增 ∪ 云端新增) − 本机删除 − 云端删除
+function mergeLog(bLog, lLog, rLog){
+  const out = {}, B = bLog || {};
+  for(const k of new Set([...Object.keys(B), ...Object.keys(lLog), ...Object.keys(rLog)])){
+    const b = B[k], l = lLog[k], r = rLog[k];
+    const bs = b ? b.done : [], ls = l ? l.done : [], rs = r ? r.done : [];
+    const lDel = new Set(bs.filter(x => !ls.includes(x))), rDel = new Set(bs.filter(x => !rs.includes(x)));
+    const done = [...new Set([...bs, ...ls.filter(x => !bs.includes(x)), ...rs.filter(x => !bs.includes(x))])].filter(x => !lDel.has(x) && !rDel.has(x));
+    const bt = b?.total, lt = l?.total, rt = r?.total, lChg = lt !== bt, rChg = rt !== bt;
+    const total = lChg && rChg ? Math.max(lt ?? 0, rt ?? 0) : lChg ? (lt ?? 0) : rChg ? (rt ?? 0) : (bt ?? 0);
+    out[k] = {done, total};
+  }
+  return out;
+}
+// 三份都已 normalizeState。返回合并结果与冲突列表（冲突对象在 merged 里暂为本机版本）
+function mergeStates(base, local, remote){
+  const conflicts = [], b = base || null;
+  const projectsOut = mergeById(b ? b.projects : null, local.projects, remote.projects, 'project', conflicts);
+  const lists = {};
+  for(const k of ['daily', 'weekly', 'nightly']) lists[k] = {
+    items: mergeById(b ? b[k].items : null, local[k].items, remote[k].items, k, conflicts),
+    log: mergeLog(b ? b[k].log : null, local[k].log, remote[k].log)};
+  return {merged:{version:3, projects:projectsOut, daily:lists.daily, weekly:lists.weekly, nightly:lists.nightly,
+    trash: mergeById(b ? b.trash : null, local.trash, remote.trash, 'trash', conflicts)}, conflicts};
 }
 let daily = {items:[], log:{}}, weekly = {items:[], log:{}}, nightly = {items:[], log:{}}, trash = [];
 const stateObj = () => ({version:3, projects, daily, weekly, nightly, trash});
@@ -1888,41 +1977,164 @@ themeBtn.addEventListener('click', () => {
 
 (function(){ const d = now(); document.getElementById('todayLine').textContent = `${d.getMonth()+1}月${d.getDate()}日 周${WEEK[d.getDay()]}`; })();
 
-/* ================= 云端保存 ================= */
+/* ================= 云端保存与多设备同步 ================= */
 const API = 'https://liangzai666.com/workbench/api';
 const AUTH_KEY = 'workbench.access';
 const PENDING_KEY = 'workbench.cloud.pending';
+const BASE_KEY = 'workbench.cloud.base';            // 本机最后一次确认与服务器一致的内容：三方合并的基准
+const RECOVERY_KEY = 'workbench.cloud.recovery';    // 最近一次冲突决定的应急副本（含落选的一方），没有界面读取
+const CHECK_EVERY = 60000, FOCUS_GAP = 5000;        // 可见时每 60 秒检查；获得焦点 / 切回可见时立即查，5 秒内不重复
 const authDlg = document.getElementById('authDlg');
 const authForm = document.getElementById('authForm');
 let accessKey = localStorage.getItem(AUTH_KEY) || sessionStorage.getItem(AUTH_KEY) || '';
 let revision = null, pendingState = null, syncing = false, syncTimer;
-function syncStatus(text, retry=false, conflict=false){
+let baseState = null, checking = false, renderPending = null, lastCheckAt = 0, conflicts = [], merge412Count = 0, mergeNote = false;
+const hhmm = () => new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
+function syncStatus(text, retry = false){
   document.getElementById('saveText').textContent = text;
   document.getElementById('retrySync').hidden = !retry;
-  document.getElementById('reloadCloud').hidden = !conflict;
 }
-async function api(method, state){
+async function api(method, state, {ifNoneMatch} = {}){
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try{
     const response = await fetch(API + '/state', {
       method, signal:controller.signal, cache:'no-store',
-      headers:{Authorization:'Bearer ' + accessKey, ...(state ? {'Content-Type':'application/json', 'If-Match':revision} : {})},
+      headers:{Authorization:'Bearer ' + accessKey, ...(state ? {'Content-Type':'application/json', 'If-Match':revision} : {}), ...(ifNoneMatch ? {'If-None-Match':ifNoneMatch} : {})},
       ...(state ? {body:state} : {})
     });
+    // Nginx / CDN 压缩会给 ETag 添加 W/；数据版本不随传输编码改变。
+    const etag = response.headers.get('ETag')?.replace(/^W\//, '');
+    if(response.status === 304) return {notModified:true, revision: etag || ifNoneMatch};   // 304 没有正文，不能调 json()
     const data = await response.json();
     if(!response.ok){
       if(response.status === 401){ localStorage.removeItem(AUTH_KEY); sessionStorage.removeItem(AUTH_KEY); accessKey = ''; }
       throw Object.assign(new Error(data.error || '服务器暂时不可用'), {status:response.status});
     }
-    // Nginx / CDN 压缩会给 ETag 添加 W/；数据版本不随传输编码改变。
-    return {data, revision:response.headers.get('ETag')?.replace(/^W\//, '')};
+    return {data, revision:etag};
   } finally { clearTimeout(timer); }
 }
 function rememberPending(){
-  if(pendingState) localStorage.setItem(PENDING_KEY, JSON.stringify({state:pendingState, revision}));
+  if(pendingState) localStorage.setItem(PENDING_KEY, JSON.stringify({state:pendingState, revision, conflicts}));
   else localStorage.removeItem(PENDING_KEY);
 }
+function setBase(src){
+  baseState = normalizeState(src);
+  localStorage.setItem(BASE_KEY, JSON.stringify({state:JSON.stringify(baseState), revision}));
+}
+function readBase(){
+  try{ const b = JSON.parse(localStorage.getItem(BASE_KEY) || 'null'); return b && b.state ? normalizeState(JSON.parse(b.state)) : null; }catch(e){ return null; }
+}
+// 把一份状态写进内存：服务器缺某个清单或回收站键时（旧服务端会丢弃未知顶层键）退回本机缓存里的值
+function adoptState(src){
+  src = JSON.parse(JSON.stringify(src || {}));   // 断开与合并输入的引用，后续编辑不会改到基准
+  projects = Array.isArray(src.projects) ? src.projects.map(normProject) : [];
+  let cache = null; try{ cache = JSON.parse(localStorage.getItem(CLOUD_CACHE_KEY) || 'null'); }catch(e){}
+  daily = normList(src.daily) || normList(cache?.daily) || {items:[], log:{}};
+  weekly = normList(src.weekly) || normList(cache?.weekly) || {items:[], log:{}};
+  nightly = normList(src.nightly, {url:true}) || normList(cache?.nightly, {url:true}) || {items:[], log:{}};
+  trash = Array.isArray(src.trash) ? normTrash(src.trash) : normTrash(cache?.trash);
+  purgeTrash();
+  if(!VIEWS.includes(selectedId) && !projects.some(p => p.id === selectedId)) selectedId = 'daily';
+  localStorage.setItem(CLOUD_CACHE_KEY, JSON.stringify(stateObj()));
+}
+// 正在编辑：开着弹窗，或光标在可编辑文字 / 有内容的输入框里
+function editing(){
+  if(document.querySelector('dialog[open]')) return true;
+  const a = document.activeElement;
+  if(!a || a === document.body) return false;
+  if(a.getAttribute && a.getAttribute('contenteditable') === 'true') return true;
+  return (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.value !== '';
+}
+// 远端数据合入内存后刷新界面；编辑中就推迟到编辑结束（失焦 / 关闭弹窗）再重绘，不打断
+function refreshAfterRemote(msg, lostProject){
+  if(editing()){
+    renderPending = {msg: msg || renderPending?.msg || null, lost: lostProject || !!renderPending?.lost};
+    syncStatus('另一台设备有新修改，编辑完成后更新');
+    return;
+  }
+  const y = window.scrollY || 0;
+  fx = false; render(); window.scrollTo(0, y);
+  if(msg) syncStatus(msg + ' ' + hhmm());
+  if(lostProject) toast('当前项目已在另一台设备上删除');
+  else if(msg) toast(msg);
+}
+function flushPending(){
+  if(!renderPending || editing()) return;
+  const {msg, lost} = renderPending; renderPending = null;
+  refreshAfterRemote(msg, lost);
+}
+// 本机没有未同步修改：直接套用云端
+function applyRemote(remoteRaw, rv){
+  const sel = selectedId;
+  revision = rv;
+  adoptState(remoteRaw); setBase(remoteRaw);
+  refreshAfterRemote('已同步另一台设备的修改', sel !== selectedId && !VIEWS.includes(sel));
+}
+// 本机有未同步修改、云端也变了：三方合并。无冲突返回 true（调用方继续提交）；有冲突时合入其余部分、显示冲突卡并返回 false
+function reconcile(remoteRaw, rv){
+  const local = normalizeState(JSON.parse(pendingState));
+  const remote = normalizeState(remoteRaw);
+  const {merged, conflicts:found} = mergeStates(baseState, local, remote);
+  const sel = selectedId;
+  adoptState(merged);
+  revision = rv; setBase(remote);   // 待提交内容相对云端的差异就是本机改动：再次 412 仍能正确合并
+  conflicts = found;
+  pendingState = JSON.stringify(stateObj()); rememberPending();
+  const lost = sel !== selectedId && !VIEWS.includes(sel);
+  if(found.length){
+    localStorage.setItem(RECOVERY_KEY, JSON.stringify({at:new Date().toISOString(), items:[]}));
+    refreshAfterRemote(null, lost);
+    renderConflicts();
+    syncStatus('两台设备改了同一处，请在右下角选择');
+    return false;
+  }
+  mergeNote = true;
+  refreshAfterRemote(null, lost);
+  return true;
+}
+function renderConflicts(){
+  document.getElementById('conflictBar').hidden = !conflicts.length;
+  document.getElementById('conflictAll').hidden = conflicts.length < 2;
+  document.getElementById('conflictList').innerHTML = conflicts.map(c => {
+    const key = esc(`${c.kind}:${c.id}`);
+    const gone = c.local === undefined ? '<span class="badge warn">本机已删除</span>' : c.remote === undefined ? '<span class="badge warn">云端已删除</span>' : '';
+    return `<li><span class="badge plain">${KIND_LABEL[c.kind]}</span><span class="ctext">${esc(c.name || '未命名')}</span>${gone}
+      <button class="btn sm" data-cres="local" data-ckey="${key}">保留本机</button><button class="btn ghost sm" data-cres="remote" data-ckey="${key}">用云端</button></li>`;
+  }).join('');
+}
+function applyChoice(c, choice){
+  const obj = choice === 'local' ? c.local : c.remote;
+  const arr = c.kind === 'project' ? projects : listOf(c.kind).items;
+  const i = arr.findIndex(x => x.id === c.id);
+  if(obj === undefined){ if(i >= 0) arr.splice(i, 1); }
+  else {
+    const copy = JSON.parse(JSON.stringify(obj));
+    if(c.kind === 'project') normProject(copy);
+    if(i >= 0) arr[i] = copy; else arr.push(copy);
+  }
+  if(c.kind !== 'project') syncTotal(c.kind);
+}
+document.getElementById('conflictBar').addEventListener('click', e => {
+  const b = e.target.closest('[data-cres]'); if(!b) return;
+  const choice = b.dataset.cres, key = b.dataset.ckey;
+  const picked = key ? conflicts.filter(c => `${c.kind}:${c.id}` === key) : [...conflicts];
+  let rec = null; try{ rec = JSON.parse(localStorage.getItem(RECOVERY_KEY) || 'null'); }catch(err){}
+  if(!rec || !Array.isArray(rec.items)) rec = {at:new Date().toISOString(), items:[]};
+  for(const c of picked){
+    // 本机版本已在 merged 内，等待决定期间用户仍可能继续编辑。
+    if(choice === 'remote') applyChoice(c, choice);
+    rec.items.push({kind:c.kind, id:c.id, label:c.label, chosen:choice, local:c.local, remote:c.remote});
+  }
+  localStorage.setItem(RECOVERY_KEY, JSON.stringify(rec));
+  conflicts = conflicts.filter(c => !picked.includes(c));
+  renderConflicts();
+  if(!VIEWS.includes(selectedId) && !cur()) selectedId = 'daily';
+  if(editing()) renderPending = renderPending || {msg:null, lost:false};
+  else { fx = false; render(); }
+  if(!conflicts.length) mergeNote = true;
+  save();   // 每个决定都持久化；全部决定后才允许提交
+});
 function queueCloudSave(){
   pendingState = JSON.stringify(stateObj());
   rememberPending();
@@ -1930,54 +2142,90 @@ function queueCloudSave(){
   syncTimer = setTimeout(syncCloud, 350);
 }
 async function syncCloud(){
-  if(syncing || !pendingState || !revision) return;
+  if(syncing || !pendingState || !revision || conflicts.length) return;   // 冲突未决定时不提交，新修改留在待提交里
   syncing = true;
   syncStatus('正在保存到服务器…');
   try{
-    while(pendingState){
+    while(pendingState && !conflicts.length){
       const snapshot = pendingState;
-      const result = await api('PUT', snapshot);
+      let result;
+      try{ result = await api('PUT', snapshot); }
+      catch(error){
+        if(error.status !== 412) throw error;
+        // 另一台设备刚写入：取云端最新内容三方合并后再提交；连续 3 次仍被抢先就停下，等下一次检查或手动重试
+        if(++merge412Count >= 3){ syncStatus('同步繁忙，稍后重试', true); return; }
+        const latest = await api('GET');
+        if(!reconcile(latest.data, latest.revision)) return;
+        continue;
+      }
       revision = result.revision;
+      setBase(JSON.parse(snapshot));
+      merge412Count = 0;
       if(pendingState === snapshot) pendingState = null;
       rememberPending();
     }
-    syncStatus('已保存到服务器 ' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}));
+    if(conflicts.length) return;
+    if(mergeNote){ mergeNote = false; syncStatus('已合并另一台设备的修改 ' + hhmm()); toast('已合并另一台设备的修改'); }
+    else syncStatus('已保存到服务器 ' + hhmm());
   }catch(error){
     rememberPending();
     if(error.status === 401) showAuth(error.message);
-    const message = error.status === 412 ? error.message : '未同步，修改已保存在本机。' + (error.status === 401 ? '请重新输入密钥。' : '请重试。');
-    syncStatus(message, error.status !== 412, error.status === 412);
+    const message = '未同步，修改已保存在本机。' + (error.status === 401 ? '请重新输入密钥。' : '请重试。');
+    syncStatus(message, true);
     toast(message);
   }finally{ syncing = false; }
 }
+// 后台检查云端：带 If-None-Match，版本没变服务端回 304。网络错误、旧服务端预检失败都静默，等下一次
+async function checkRemote(reason){
+  if(!CLOUD || !accessKey || !revision || authDlg.open || checking || syncing || conflicts.length) return;
+  if((reason === 'focus' || reason === 'visible') && Date.now() - lastCheckAt < FOCUS_GAP) return;
+  checking = true; lastCheckAt = Date.now();
+  try{
+    const result = await api('GET', null, {ifNoneMatch:revision});
+    if(result.notModified || result.revision === revision || syncing || conflicts.length) return;
+    // 拿到结果这一刻再看本机：请求期间用户可能已经改了东西
+    if(pendingState){
+      merge412Count = 0;
+      syncing = true;
+      let ok = false;
+      try{ ok = reconcile(result.data, result.revision); } finally{ syncing = false; }
+      if(ok) syncCloud();
+    } else applyRemote(result.data, result.revision);
+  }catch(error){
+    if(error.status === 401) showAuth(error.message);   // 密钥失效时与保存失败一样请求重新输入
+  }finally{ checking = false; }
+}
 async function loadCloud(){
-  const result = await api('GET');
+  const result = await api('GET');   // 首次整份加载，不带 If-None-Match（也避免旧服务端预检失败）
   revision = result.revision;
   const cached = JSON.parse(localStorage.getItem(PENDING_KEY) || 'null');
   if(cached?.revision) cached.revision = cached.revision.replace(/^W\//, '');
   pendingState = cached?.state || null;
-  const src = pendingState ? JSON.parse(pendingState) : result.data;
-  projects = src.projects.map(normProject);
-  // 服务端没有某个清单或回收站时（旧服务端会丢弃未知顶层键），退回本机缓存里的值：不跨设备同步，但不丢
-  let cache = null; try{ cache = JSON.parse(localStorage.getItem(CLOUD_CACHE_KEY) || 'null'); }catch(e){}
-  daily = normList(src.daily) || normList(cache?.daily) || {items:[], log:{}};
-  weekly = normList(src.weekly) || normList(cache?.weekly) || {items:[], log:{}};
-  nightly = normList(src.nightly, {url:true}) || normList(cache?.nightly, {url:true}) || {items:[], log:{}};
-  trash = Array.isArray(src.trash) ? normTrash(src.trash) : normTrash(cache?.trash);
-  purgeTrash();
-  if(pendingState && cached.revision !== revision){
-    revision = cached.revision;
-    syncStatus('服务器有新版本，本机修改尚未同步。请先导出再重新加载。', false, true);
-  }else syncStatus('已连接服务器');
-  if(!VIEWS.includes(selectedId) && !projects.some(p => p.id === selectedId)) selectedId = 'daily';
-  localStorage.setItem(CLOUD_CACHE_KEY, JSON.stringify(stateObj()));
+  const stale = !!pendingState && cached.revision !== revision;   // 本机待提交的修改基于旧版本：需要合并
+  baseState = readBase();
+  conflicts = pendingState && Array.isArray(cached.conflicts) ? cached.conflicts : [];
+  if(conflicts.length){
+    revision = cached.revision; // 决定完成后以原版本提交；如果云端又改过，412 会重新合并
+    adoptState(JSON.parse(pendingState));
+  } else if(stale) adoptState(JSON.parse(pendingState));   // 先显示本机内容，登录完成后合并
+  else { adoptState(pendingState ? JSON.parse(pendingState) : result.data); setBase(result.data); }
+  syncStatus('已连接服务器');
   localStorage.setItem(AUTH_KEY, accessKey);
   sessionStorage.removeItem(AUTH_KEY);
   authDlg.close();
   document.documentElement.classList.remove('cloud-locked');
   document.getElementById('lockBtn').hidden = false;
   fx = true; render();
-  if(pendingState && cached.revision === result.revision) syncCloud();
+  if(conflicts.length){
+    renderConflicts();
+    syncStatus('两台设备改了同一处，请在右下角选择');
+  } else if(stale){
+    merge412Count = 0;
+    syncing = true;
+    let ok = false;
+    try{ ok = reconcile(result.data, result.revision); } finally{ syncing = false; }
+    if(ok) syncCloud();
+  } else if(pendingState) syncCloud();
 }
 function showAuth(message=''){
   document.getElementById('authError').textContent = message;
@@ -1994,14 +2242,8 @@ authForm.addEventListener('submit', async e => {
   finally{ document.getElementById('authSubmit').disabled = false; }
 });
 document.getElementById('retrySync').addEventListener('click', () => {
+  merge412Count = 0;
   if(!accessKey) showAuth(); else syncCloud();
-});
-document.getElementById('reloadCloud').addEventListener('click', async () => {
-  if(!confirm('先导出本机备份，再加载服务器最新内容？')) return;
-  document.getElementById('exportBtn').click();
-  localStorage.setItem('workbench.cloud.recovery', pendingState || '');
-  pendingState = null; rememberPending();
-  try{ await loadCloud(); }catch(error){ showAuth('连接失败，请重试。'); }
 });
 document.getElementById('lockBtn').addEventListener('click', () => {
   if(pendingState){ toast('请等修改同步成功后再锁定。'); return; }
@@ -2012,6 +2254,12 @@ document.getElementById('lockBtn').addEventListener('click', () => {
 window.addEventListener('beforeunload', e => {
   if(CLOUD && pendingState){ e.preventDefault(); e.returnValue = ''; }
 });
+// 检查时机：窗口获得焦点、切回可见、可见期间每 60 秒；编辑结束（失焦 / 关闭弹窗）时补上推迟的重绘
+window.addEventListener('focus', () => checkRemote('focus'));
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') checkRemote('visible'); });
+if(CLOUD) setInterval(() => { if(document.visibilityState === 'visible') checkRemote('interval'); }, CHECK_EVERY);
+main.addEventListener('focusout', () => setTimeout(flushPending, 0));
+document.querySelectorAll('dialog').forEach(dl => dl.addEventListener('close', () => setTimeout(flushPending, 0)));
 purgeTrash();   // 读入后清除过期条目与孤儿子条目（只在内存里，下次保存时落盘）；云端模式在 loadCloud 里再清一次
 render();
 if(CLOUD){
